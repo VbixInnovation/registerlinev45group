@@ -179,12 +179,24 @@
       font-size: 17px;
     }
 
+    .thank-you.error {
+      margin-top: 24px;
+      padding: 24px 20px;
+      background: rgba(231, 76, 60, 0.08);
+      border: 1px solid rgba(231, 76, 60, 0.35);
+      border-radius: 12px;
+    }
+
     .thank-you.error h2 {
       color: #c0392b;
+      font-size: 22px;
     }
 
     .thank-you.error p {
       color: #c0392b;
+      font-size: 15px;
+      line-height: 1.6;
+      white-space: pre-line;
     }
 
     .status-message {
@@ -406,48 +418,55 @@
       main();
     });
 
-    function buildProxyUrl(endpoint) {
-      // cache buster กัน proxy ตอบซ้ำ
-      const bust = `_=${Date.now()}_${Math.random().toString(16).slice(2)}`;
-      return `https://corsproxy.io/?${encodeURIComponent(endpoint + (endpoint.includes("?") ? "&" : "?") + bust)}`;
+    function extractErrorDetail(rawText, status, statusText) {
+      if (!rawText) return `HTTP ${status} ${statusText || ""}`.trim();
+      try {
+        const parsed = JSON.parse(rawText);
+        const msg = parsed?.en_message || parsed?.message || parsed?.error || parsed?.error_code || parsed?.type;
+        if (msg) return String(msg);
+      } catch (_) { }
+      return rawText.slice(0, 300);
     }
 
-    async function safeJson(response) {
-      const text = await response.text();
-      try {
-        return JSON.parse(text);
-      } catch {
-        // โยน error ที่อ่านง่าย พร้อม text ตัดสั้น
-        const preview = text?.slice(0, 300);
-        throw new Error(`Response is not JSON. status=${response.status} ${response.statusText}. bodyPreview=${preview}`);
+    function formatFetchNetworkError(err, actionLabel) {
+      const msg = err?.message || String(err);
+      if (/failed to fetch|networkerror|load failed/i.test(msg)) {
+        return `${actionLabel}: ${msg} (ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์ได้ อาจเกิดจากเน็ตหลุด, CORS หรือ Proxy ขัดข้อง)`;
       }
+      return `${actionLabel}: ${msg}`;
     }
 
     async function postJsonViaProxy(endpoint, payloadObj, headersExtra = {}) {
       const proxyUrl = buildProxyUrl(endpoint);
 
-      const response = await fetch(proxyUrl, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Accept": "application/json",
-          "X-Access-Key-Id": accessKey,
-          "X-Access-Key-Secret": accessKeySecret,
-          "X-Requested-With": "XMLHttpRequest",
-          ...headersExtra
-        },
-        body: JSON.stringify(payloadObj),
-        cache: "no-store"
-      });
+      let response;
+      try {
+        response = await fetch(proxyUrl, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "X-Access-Key-Id": accessKey,
+            "X-Access-Key-Secret": accessKeySecret,
+            "X-Requested-With": "XMLHttpRequest",
+            ...headersExtra
+          },
+          body: JSON.stringify(payloadObj),
+          cache: "no-store"
+        });
+      } catch (networkErr) {
+        throw new Error(formatFetchNetworkError(networkErr, "เชื่อมต่อ Proxy/Dataform ไม่สำเร็จ"));
+      }
 
       if (!response.ok) {
-        // ดึง body มาช่วย debug
         const errText = await response.text().catch(() => "");
-        throw new Error(`Request failed: ${response.status} ${response.statusText}. bodyPreview=${errText.slice(0, 300)}`);
+        const detail = extractErrorDetail(errText, response.status, response.statusText);
+        throw new Error(`Request failed: ${response.status} ${response.statusText}. ${detail}`);
       }
 
       return safeJson(response);
     }
+
     function buildProxyUrl(endpoint) {
       const bust = `_=${Date.now()}_${Math.random().toString(16).slice(2)}`;
       const target = endpoint + (endpoint.includes("?") ? "&" : "?") + bust;
@@ -469,7 +488,9 @@
 
     const WORKER_SUBMIT_URL = "https://v45-kissflow-proxy.kissflow.workers.dev/submit";
 
-    async function backupToDataform(payloadObj, files, status, responseText, instanceId = "") {
+    async function backupToDataform(payloadObj, files, status, responseText, instanceId = "", options = {}) {
+      const { throwOnError = false } = options;
+      let formID = "";
       try {
         const safePayload = payloadObj || {};
 
@@ -478,7 +499,7 @@
           try {
             const parsed = typeof responseText === "string" ? JSON.parse(responseText) : responseText;
             finalInstanceId = parsed?._id || "";
-          } catch (_) {}
+          } catch (_) { }
         }
 
         const now = new Date();
@@ -495,49 +516,58 @@
 
         console.log("💾 Sending backup record to Dataform:", recordData);
         const result = await newDataformRecord(domain, accountID, accessKey, dataformID, recordData);
-        const formID = result?._id || result?.Id || result?.id || result?.Data?._id || (Array.isArray(result) && result[0]?._id);
+        formID = result?._id || result?.Id || result?.id || result?.Data?._id || (Array.isArray(result) && result[0]?._id) || "";
 
-        if (formID && files && files.length > 0) {
+        if (!formID) {
+          throw new Error("ไม่ได้รับรหัสรายการ (_id) จาก Dataform หลังสร้างข้อมูลสำรอง");
+        }
+
+        if (files && files.length > 0) {
           console.log(`📎 Uploading ${files.length} file(s) to Dataform record (${formID})...`);
           await uploadAttachmentsToDataform(domain, accountID, accessKey, dataformID, formID, "Back_Up_Files", files, false);
         }
 
-        return result;
+        return { result, formID };
       } catch (err) {
-        console.warn("⚠️ backupToDataform warning:", err);
+        const reason = err?.message || String(err);
+        console.warn("⚠️ backupToDataform error:", reason);
+
+        // ถ้าสร้างเรคคอร์ด Dataform ไปแล้วแต่ขั้นตอนอัปโหลดไฟล์พัง ให้บันทึกสาเหตุลงเรคคอร์ดนั้นด้วย
+        if (formID) {
+          try {
+            await updateDataformRecords(domain, accountID, accessKey, dataformID, [
+              { _id: formID, Response: `Upload to Dataform failed: ${reason}` }
+            ]);
+          } catch (_) { }
+        }
+
+        if (throwOnError) {
+          throw err;
+        }
         return null;
       }
     }
 
-    async function postJson(payloadObj, files = fileInput?.files) {
-      let rawResponseText = "";
+    async function postJson(payloadObj) {
+      let response;
       try {
-        const response = await fetch(WORKER_SUBMIT_URL, {
+        response = await fetch(WORKER_SUBMIT_URL, {
           method: "POST",
           headers: { "Content-Type": "application/json", "Accept": "application/json" },
           body: JSON.stringify(payloadObj),
         });
-
-        rawResponseText = await response.text();
-
-        if (!response.ok) {
-          throw new Error(`Submit failed: ${response.status} ${rawResponseText.slice(0, 300)}`);
-        }
-
-        const data = JSON.parse(rawResponseText);
-        const instanceId = data?._id || "";
-
-        // เมื่อได้ข้อมูลมาแล้ว -> ส่ง Contractor_Name... ไปที่ Dataform และส่งไฟล์ตามไป
-        await backupToDataform(payloadObj, files, "Success", rawResponseText, instanceId);
-
-        return data;
-      } catch (error) {
-        // เมื่อ error -> ส่ง Contractor_Name... พร้อม Response ของ error ไปที่ Dataform และส่งไฟล์ตามไป
-        const errResp = rawResponseText || error?.message || String(error);
-        await backupToDataform(payloadObj, files, "Error", errResp, "");
-
-        throw error;
+      } catch (networkErr) {
+        throw new Error(formatFetchNetworkError(networkErr, "ส่งข้อมูลสร้างงานไม่สำเร็จ"));
       }
+
+      const rawResponseText = await response.text();
+
+      if (!response.ok) {
+        const detail = extractErrorDetail(rawResponseText, response.status, response.statusText);
+        throw new Error(`Submit failed (${response.status}): ${detail}`);
+      }
+
+      return { data: JSON.parse(rawResponseText), rawResponseText };
     }
 
     form.addEventListener("submit", async (event) => {
@@ -547,7 +577,6 @@
       spinner.style.display = "block";
       thankYou.style.display = "none";
       thankYou.classList.remove("error");
-
 
       if (!userId) {
         isSubmitting = false;
@@ -578,20 +607,38 @@
 
       submitButton.disabled = true;
 
-      let submissionResult = null;
-      try {
-        const formDataPayload = {
-          Contractor_Name: contractorName,
-          Technician_Name: contactName,
-          Contract_No: contractNo,
-          Line_ID: lineId,
-          UserID: userId,
-          Project_Name: projectName,
-          Contractor_Type: contractorType,
-          Reason: reason,
-        };
+      const formDataPayload = {
+        Contractor_Name: contractorName,
+        Technician_Name: contactName,
+        Contract_No: contractNo,
+        Line_ID: lineId,
+        UserID: userId,
+        Project_Name: projectName,
+        Contractor_Type: contractorType,
+        Reason: reason,
+      };
 
-        submissionResult = await postJson(formDataPayload, fileInput.files);
+      let backupFormID = "";
+      let submissionResult = null;
+      let currentStage = "backup";
+
+      try {
+        // ขั้นที่ 1: เก็บข้อมูลและอัปโหลดไฟล์เข้า Dataform ก่อนเสมอ (ถ้าพังตรงนี้ จะไม่สร้างงานใน Process)
+        const backupRes = await backupToDataform(
+          formDataPayload,
+          fileInput.files,
+          "Pending",
+          "กำลังอัปโหลดไฟล์เข้า Dataform...",
+          "",
+          { throwOnError: true }
+        );
+        backupFormID = backupRes?.formID || "";
+
+        // ขั้นที่ 2: เมื่อ Dataform รับข้อมูลและไฟล์สำเร็จแล้ว จึงค่อยสร้างงานใน Process หลัก
+        currentStage = "submit";
+        const submitRes = await postJson(formDataPayload);
+        submissionResult = submitRes.data;
+        const rawResponseText = submitRes.rawResponseText;
 
         console.log("✅ Sent via Proxy:", submissionResult);
 
@@ -602,6 +649,23 @@
           throw new Error("Missing record identifiers from submission response");
         }
 
+        // อัปเดต _id และ Response ของงานหลักกลับไปที่เรคคอร์ด Dataform เดิม (best-effort)
+        if (backupFormID) {
+          try {
+            await updateDataformRecords(domain, accountID, accessKey, dataformID, [
+              {
+                _id: backupFormID,
+                Instance_Id_Contractor_Revision: recordId,
+                Response: rawResponseText
+              }
+            ]);
+          } catch (updateErr) {
+            console.warn("⚠️ Could not update Dataform response after submit:", updateErr);
+          }
+        }
+
+        // ขั้นที่ 3: อัปโหลดไฟล์เข้า Process หลัก
+        currentStage = "upload_process";
         if (fileInput.files.length > 0) {
           await uploadAttachments(recordId, activityInstanceId, fileInput.files);
         }
@@ -613,29 +677,45 @@
           lockForm: true
         });
       } catch (error) {
-        console.error("❌ Error:", error);
+        const errMessage = error?.message || String(error);
+        console.error(`❌ Error (${currentStage}):`, errMessage, error);
 
-        // ถ้า submissionResult มีค่าแล้ว แปลว่า postJson ผ่านไปแล้ว แต่ uploadAttachments (ใน Process) ล้มเหลวทีหลัง
-        // ป้องกันการบันทึก backup ซ้ำซ้อน หาก postJson พังตัว postJson จะ backup ไปแล้ว
-        if (submissionResult) {
-          await backupToDataform({
-            Contractor_Name: contractorName,
-            Technician_Name: contactName,
-            Contract_No: contractNo,
-            Line_ID: lineId,
-            UserID: userId,
-            Project_Name: projectName,
-            Contractor_Type: contractorType,
-            Reason: reason,
-          }, fileInput.files, "Attachment_Error", error?.message || String(error), submissionResult?._id || "");
+        // อัปเดตสาเหตุ Error ลงเรคคอร์ด Dataform เดิมหากเคยสร้างไว้แล้ว
+        if (backupFormID && currentStage !== "backup") {
+          try {
+            await updateDataformRecords(domain, accountID, accessKey, dataformID, [
+              {
+                _id: backupFormID,
+                Instance_Id_Contractor_Revision: submissionResult?._id || "",
+                Response: `${currentStage === "submit" ? "Process submit error" : "Process attachment error"}: ${errMessage}`
+              }
+            ]);
+          } catch (_) { }
         }
 
-        showThankYouMessage({
-          title: "❌ เกิดข้อผิดพลาด",
-          message: "ระบบไม่สามารถบันทึกข้อมูลได้ในขณะนี้ กรุณาตรวจสอบการเชื่อมต่อหรือลองใหม่อีกครั้ง ถ้าหากมีข้อความแจ้งเตือนใบงานสำเร็จรบกวนไม่ส่งข้อมูลซ้ำ",
-          isError: true,
-          lockForm: true
-        });
+        if (currentStage === "backup") {
+          showThankYouMessage({
+            title: "❌ ไม่สามารถอัปโหลดไฟล์ได้",
+            message: `ระบบไม่สามารถรับหรืออัปโหลดไฟล์ได้ จึงยังไม่ได้สร้างรายการงาน\nสาเหตุ: \n\nกรุณาตรวจสอบไฟล์หรือการเชื่อมต่ออินเทอร์เน็ต แล้วกดส่งข้อมูลใหม่อีกครั้ง`,
+            isError: true,
+            lockForm: false
+          });
+        } else if (currentStage === "submit") {
+          showThankYouMessage({
+            title: "❌ ไม่สามารถสร้างรายการงานได้",
+            message: `บันทึกข้อมูลสำรองเรียบร้อยแล้ว แต่ไม่สามารถส่งคำขอสร้างงานได้\nสาเหตุ: \n\nกรุณาตรวจสอบการเชื่อมต่อแล้วลองส่งใหม่อีกครั้ง`,
+            isError: true,
+            lockForm: false
+          });
+        } else {
+          showThankYouMessage({
+            title: "❌ อัปโหลดไฟล์เข้าใบงานไม่สำเร็จ",
+            message: `ระบบสร้างใบงานสำเร็จบางส่วน แต่ไม่สามารถส่งไฟล์แนบเข้าใบงานหลักได้\nสาเหตุ: \n\nไฟล์ของท่านถูกสำรองไว้แล้ว กรุณาแจ้งทีมงานหรือตรวจสอบข้อมูลก่อนส่งซ้ำ`,
+            isError: true,
+            lockForm: true
+          });
+        }
+
         submitButton.disabled = false;
       } finally {
         isSubmitting = false;
@@ -658,10 +738,18 @@
 
       const url = `${WORKER_BASE}/upload?recordId=${encodeURIComponent(recordId)}&activityInstanceId=${encodeURIComponent(activityInstanceId)}`;
 
-      const resp = await fetch(url, { method: "POST", body: formData });
-      const text = await resp.text();
+      let resp;
+      try {
+        resp = await fetch(url, { method: "POST", body: formData });
+      } catch (networkErr) {
+        throw new Error(formatFetchNetworkError(networkErr, "อัปโหลดไฟล์เข้าสู่ระบบงานหลักไม่สำเร็จ"));
+      }
 
-      if (!resp.ok) throw new Error(`Attachment upload failed: ${resp.status} ${text.slice(0, 300)}`);
+      const text = await resp.text();
+      if (!resp.ok) {
+        const detail = extractErrorDetail(text, resp.status, resp.statusText);
+        throw new Error(`Attachment upload failed (${resp.status}): ${detail}`);
+      }
       return text;
     }
 
@@ -674,6 +762,7 @@
         formSection.style.display = "none";
       } else {
         formSection.style.display = "block";
+        thankYou.scrollIntoView({ behavior: "smooth", block: "nearest" });
       }
     }
 
@@ -681,29 +770,25 @@
       return accessKeySecret;
     }
 
-    async function updateDataformRecords(domainParam, accountIDParam, accessKeyParam, dataformID, records = []) {
-      try {
-        const dom = domainParam || domain;
-        const accId = accountIDParam || accountID;
-        const accKey = accessKeyParam || accessKey;
-        const dfId = dataformID || dataformID;
+    async function updateDataformRecords(domainParam, accountIDParam, accessKeyParam, dataformIDParam, records = []) {
+      const dom = domainParam || domain;
+      const accId = accountIDParam || accountID;
+      const accKey = accessKeyParam || accessKey;
+      const dfId = dataformIDParam || dataformID;
 
-        const url = `https://${dom}/form/2/${accId}/${dfId}/batch`;
-        return await postJsonViaProxy(url, records, {
-          "X-Access-Key-Id": accKey,
-          "X-Access-Key-Secret": getSecret(accKey)
-        });
-      } catch (err) {
-        console.warn("⚠️ updateDataformRecords warning:", err);
-      }
+      const url = `https://${dom}/form/2/${accId}/${dfId}/batch`;
+      return await postJsonViaProxy(url, records, {
+        "X-Access-Key-Id": accKey,
+        "X-Access-Key-Secret": getSecret(accKey)
+      });
     }
 
-    async function newDataformRecord(domainParam, accountIDParam, accessKeyParam, dataformID, data = {}) {
+    async function newDataformRecord(domainParam, accountIDParam, accessKeyParam, dataformIDParam, data = {}) {
       try {
         const dom = domainParam || domain;
         const accId = accountIDParam || accountID;
         const accKey = accessKeyParam || accessKey;
-        const dfId = dataformID || dataformID;
+        const dfId = dataformIDParam || dataformID;
 
         const url = `https://${dom}/form/2/${accId}/${dfId}/create/submit`;
         const result = await postJsonViaProxy(url, data, {
@@ -713,7 +798,7 @@
         console.log("✅ Backup dataform created:", result);
         return result;
       } catch (err) {
-        console.error("❌ Backup dataform error:", err);
+        console.error("❌ Backup dataform error:", err?.message || err);
         throw err;
       }
     }
@@ -726,44 +811,72 @@
         const dfId = dataformIDParam || dataformID;
 
         if (!formID) {
-          console.warn("⚠️ uploadAttachmentsToDataform: Missing formID");
-          return;
+          throw new Error("ไม่พบ formID ของรายการ Dataform จึงไม่สามารถอัปโหลดไฟล์ได้");
         }
 
         if (deleted) {
-          await updateDataformRecords(dom, accId, accKey, dfId, [{ "_id": formID, [fieldID]: null }]);
+          try {
+            await updateDataformRecords(dom, accId, accKey, dfId, [{ "_id": formID, [fieldID]: null }]);
+          } catch (delErr) {
+            throw new Error(`ล้างไฟล์เดิมในช่อง ${fieldID} ไม่สำเร็จ: ${delErr?.message || delErr}`);
+          }
         }
 
         const fileList = Array.from(files || []);
-        if (fileList.length === 0) return;
+        if (fileList.length === 0) return [];
 
         const url = `https://${dom}/form/2/${accId}/${dfId}/${formID}/${fieldID}/attachment`;
-        const proxyUrl = buildProxyUrl(url);
-
         const results = [];
+
         for (const file of fileList) {
+          const proxyUrl = buildProxyUrl(url);
           const formData = new FormData();
           formData.append("file", file, file.name);
 
-          const response = await fetch(proxyUrl, {
-            method: "POST",
-            headers: {
-              "Accept": "application/json",
-              "X-Access-Key-Id": accKey,
-              "X-Access-Key-Secret": getSecret(accKey),
-              "X-Requested-With": "XMLHttpRequest"
-            },
-            body: formData,
-            cache: "no-store"
-          });
+          let response;
+          try {
+            response = await fetch(proxyUrl, {
+              method: "POST",
+              headers: {
+                "Accept": "application/json",
+                "X-Access-Key-Id": accKey,
+                "X-Access-Key-Secret": getSecret(accKey),
+                "X-Requested-With": "XMLHttpRequest"
+              },
+              body: formData,
+              cache: "no-store"
+            });
+          } catch (networkErr) {
+            throw new Error(formatFetchNetworkError(networkErr, `อัปโหลดไฟล์ "${file.name}" เข้า Dataform ไม่สำเร็จ`));
+          }
 
           const respText = await response.text().catch(() => "");
+
+          if (!response.ok) {
+            const detail = extractErrorDetail(respText, response.status, response.statusText);
+            throw new Error(`อัปโหลดไฟล์ "${file.name}" เข้า Dataform ไม่สำเร็จ (HTTP ${response.status}): ${detail}`);
+          }
+
+          // ตรวจสอบกรณี API ตอบ HTTP 200 แต่เนื้อหาข้างในเป็น error ของ Kissflow
+          try {
+            const parsed = JSON.parse(respText);
+            if (parsed?.status === "error" || parsed?.type === "processError" || parsed?.error_code) {
+              const detail = parsed?.en_message || parsed?.message || respText.slice(0, 300);
+              throw new Error(`อัปโหลดไฟล์ "${file.name}" เข้า Dataform ไม่สำเร็จ: ${detail}`);
+            }
+          } catch (parseOrApiErr) {
+            if (parseOrApiErr?.message?.startsWith("อัปโหลดไฟล์")) {
+              throw parseOrApiErr;
+            }
+          }
+
           console.log(`📎 Uploaded ${file.name} to Dataform (${formID}/${fieldID}): status=${response.status}`);
           results.push({ name: file.name, status: response.status, ok: response.ok, body: respText });
         }
+
         return results;
       } catch (err) {
-        console.error("❌ uploadAttachmentsToDataform error:", err);
+        console.error("❌ uploadAttachmentsToDataform error:", err?.message || err, err);
         throw err;
       }
     }
