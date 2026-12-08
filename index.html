@@ -322,6 +322,7 @@
         <div class="upload-box">
           <input type="file" id="fileUpload" multiple required>
           <p>ลากไฟล์มาวางที่นี่ หรือคลิกเพื่ออัปโหลด</p>
+          <p style="font-size: 13px; color: #c0392b; margin: 6px 0 0;">หมายเหตุ: ขนาดไฟล์ต้องไม่เกิน 4 MB ต่อไฟล์</p>
         </div>
 
         <div class="spinner" id="spinner"></div>
@@ -570,6 +571,25 @@
       return { data: JSON.parse(rawResponseText), rawResponseText };
     }
 
+    const MAX_FILE_SIZE_BYTES = 4 * 1024 * 1024;
+
+    function validateSelectedFiles() {
+      fileInput.setCustomValidity("");
+      const oversizedFile = Array.from(fileInput.files || []).find((f) => f.size > MAX_FILE_SIZE_BYTES);
+      if (oversizedFile) {
+        const sizeMB = (oversizedFile.size / (1024 * 1024)).toFixed(2);
+        fileInput.setCustomValidity(`ไฟล์ "${oversizedFile.name}" มีขนาด ${sizeMB} MB ซึ่งเกินกำหนด 4 MB`);
+        return false;
+      }
+      return true;
+    }
+
+    fileInput.addEventListener("change", () => {
+      if (!validateSelectedFiles()) {
+        fileInput.reportValidity();
+      }
+    });
+
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
       if (isSubmitting) return;
@@ -598,7 +618,7 @@
       const lineId = document.getElementById("lineId").value;
       const reason = document.getElementById("reason").value;
 
-      if (fileInput.files.length === 0) {
+      if (fileInput.files.length === 0 || !validateSelectedFiles()) {
         isSubmitting = false;
         spinner.style.display = "none";
         fileInput.reportValidity();
@@ -696,7 +716,7 @@
         if (currentStage === "backup") {
           showThankYouMessage({
             title: "❌ ไม่สามารถอัปโหลดไฟล์ได้",
-            message: `ระบบไม่สามารถรับหรืออัปโหลดไฟล์ได้ จึงยังไม่ได้สร้างรายการงาน\nสาเหตุ: \n\nกรุณาตรวจสอบไฟล์หรือการเชื่อมต่ออินเทอร์เน็ต แล้วกดส่งข้อมูลใหม่อีกครั้ง`,
+            message: `ระบบไม่สามารถรับหรืออัปโหลดไฟล์ได้ จึงยังไม่ได้สร้างรายการงาน\nสาเหตุ: \n\nกรุณาตรวจสอบขนาดไฟล์ที่ใหญ่เกินหรือการเชื่อมต่ออินเทอร์เน็ต แล้วกดส่งข้อมูลใหม่อีกครั้ง`,
             isError: true,
             lockForm: false
           });
